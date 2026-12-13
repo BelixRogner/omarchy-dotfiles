@@ -1,0 +1,60 @@
+#!/bin/bash
+# screen-wake: bring the desktop monitor back after a failed DPMS wake on Hyprland + NVIDIA.
+#
+# Symptom (2026-10-14): after the Omarchy idle service switches the output off, the NVIDIA driver (610.57.04,
+# RTX 5090, Samsung Odyssey G95NC on DP-2 at 7680x2160@240, DSC) fails to power the display engine back up:
+#   kernel: NVRM: GPU0 refcntRequestReference_IMPL: Failed to enter state 1 (...)
+#   hyprland.log: drm: Cannot commit when a page-flip is awaiting
+# Hyprland believes the output is on (dpmsStatus 1) but no modeset is committed; the monitor sees no signal.
+# What works: force a REAL modeset to a different (lower-bandwidth) mode so the stale page-flip drains, then
+# reload the config so monitors.lua re-applies the configured mode.
+#
+# Usage: screen-wake            (auto-picks the monitor and a fallback mode)
+#        screen-wake --status   (only report what the compositor sees)
+set -u
+
+sig=$(ls -t /run/user/$(id -u)/hypr 2>/dev/null | head -1)
+[ -n "$sig" ] || { echo "no Hyprland instance found"; exit 1; }
+export HYPRLAND_INSTANCE_SIGNATURE=$sig
+log=/run/user/$(id -u)/hypr/$sig/hyprland.log
+
+status() {
+  hyprctl monitors -j | python3 -c '
+import json, sys
+for m in json.load(sys.stdin):
+    print("%s (%s): %dx%d@%.0f dpms=%s disabled=%s" % (m["name"], m["description"], m["width"], m["height"],
+          m["refreshRate"], m["dpmsStatus"], m["disabled"]))'
+  echo "log: modesets $(grep -c 'Modesetting' "$log") page-flip errors $(grep -c 'page-flip is awaiting' "$log") stale flips $(grep -c 'stale pf event' "$log")"
+  echo "NVRM wake failures in the last 15 min: $(journalctl -k --since "15 min ago" --no-pager 2>/dev/null | grep -c 'refcntRequestReference')"
+}
+
+if [ "${1:-}" = "--status" ]; then status; exit 0; fi
+
+IFS=$'\t' read -r name desc current fallback < <(hyprctl monitors -j | python3 -c '
+import json, sys
+m = json.load(sys.stdin)[0]
+cur = (m["width"], m["height"], round(m["refreshRate"]))
+modes = []
+for s in m["availableModes"]:
+    wh, hz = s.split("@"); w, h = wh.split("x"); modes.append((int(w), int(h), round(float(hz[:-2]))))
+# a lower-bandwidth mode at the same refresh if possible, else any other mode
+cands = [x for x in modes if x != cur and x[0] * x[1] < cur[0] * cur[1] and x[2] == cur[2]] or [x for x in modes if x != cur]
+cands.sort(key=lambda x: -(x[0] * x[1]))
+fb = cands[0]
+print(m["name"], "desc:" + m["description"], "%dx%d@%d" % cur, "%dx%d@%d" % fb, sep="\t")')
+
+echo "monitor $name, configured $current; switching to $fallback to force a modeset"
+ms0=$(grep -c 'Modesetting' "$log"); pf0=$(grep -c 'page-flip is awaiting' "$log")
+hyprctl -q eval "hl.monitor({ output = \"$desc\", mode = \"$fallback\", position = \"0x0\", scale = 1.25 })"
+sleep 5
+echo "reloading the config so monitors.lua re-applies $current"
+hyprctl -q reload
+sleep 6
+ms1=$(grep -c 'Modesetting' "$log"); pf1=$(grep -c 'page-flip is awaiting' "$log")
+echo "modesets attempted: $((ms1 - ms0)), page-flip errors: $((pf1 - pf0))"
+status
+if [ "$pf1" != "$pf0" ]; then
+  echo "still failing: switch the monitor off and on at its button (or re-plug the DisplayPort cable), then run screen-wake again"
+  exit 2
+fi
+echo "done"

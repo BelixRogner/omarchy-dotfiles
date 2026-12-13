@@ -1,0 +1,6 @@
+#!/bin/bash
+# Reload systemd's user units and enable the ones these dotfiles ship. Runs again whenever a unit changes.
+# agent-window-mover.service: {{ include "dot_config/systemd/user/agent-window-mover.service" | sha256sum }}
+set -eu
+systemctl --user daemon-reload
+systemctl --user enable --now agent-window-mover.service

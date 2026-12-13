@@ -1,0 +1,20 @@
+#!/bin/bash
+# Keep the screen awake (no screensaver / auto-lock) while a game window is open.
+# Controller input doesn't count as activity, so Omarchy would otherwise idle mid-game.
+# Started from ~/.config/hypr/autostart.lua. Only undoes stay-awake if it turned it on itself.
+
+GAMES='^(steam_app_.*|Liftoff.*|gamescope)$'
+INTERVAL=15
+we_enabled=false
+
+while true; do
+  if hyprctl clients -j 2>/dev/null | jq -e --arg re "$GAMES" 'any(.[]; .class | test($re))' >/dev/null; then
+    if ! $we_enabled && [[ $(omarchy toggle idle status | jq -r .enabled) != true ]]; then
+      omarchy toggle idle stay-awake >/dev/null && we_enabled=true
+    fi
+  elif $we_enabled; then
+    omarchy toggle idle allow-idle >/dev/null
+    we_enabled=false
+  fi
+  sleep "$INTERVAL"
+done

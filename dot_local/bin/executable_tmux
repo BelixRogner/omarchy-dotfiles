@@ -1,0 +1,41 @@
+#!/bin/sh
+# Guard in front of /usr/bin/tmux (supervisor, 7 Dec 2026). On that day a worker ran
+# `TMUX_TMPDIR=<sandbox> tmux kill-server` inside its pane. $TMUX wins over TMUX_TMPDIR, so it ended the
+# live server and every session on the machine. This passes everything through and refuses only
+# kill-server on the live default socket. Remove this file to switch the guard off; for one deliberate
+# use, run /usr/bin/tmux kill-server.
+real=${RADIX_REAL_TMUX:-/usr/bin/tmux}
+# A fenced session has a tmux server of its own (RADIX_SESSION_TMUX). Note a call that goes to the live one instead.
+if [ -n "$RADIX_SESSION_TMUX" ]; then (
+  L= S=
+  while getopts ':2CDlNuvVc:f:L:S:T:' o; do
+    case $o in L) L=$OPTARG ;; S) S=$OPTARG ;; esac
+  done
+  live=${RADIX_LIVE_SOCKET:-/tmp/tmux-$(id -u)/default}
+  if [ -z "$S" ] && [ "${L:-default}" = default ] && [ ! -d "$TMUX_TMPDIR" ]; then S=$live; fi
+  [ -n "$S" ] && [ "$(readlink -f "$S")" = "$(readlink -f "$live")" ] || exit 0
+  shift $((OPTIND - 1))
+  echo "$(date -Is) ${RADIX_AGENT_ID:-unknown} from=$(cat /proc/$PPID/comm) tmux ${1:-}" >> "${RADIX_LIVE_TMUX_LOG:-$HOME/.local/state/radix/live-tmux-calls.log}"
+) 2>/dev/null; fi
+hit=
+for a in "$@"; do
+  case $a in kill-ser|kill-serv|kill-serve|kill-server) hit=1 ;; esac
+done
+[ -n "$hit" ] || exec "$real" "$@"
+# Ask tmux itself, with the same server options, which socket this call would reach.
+sock=$(
+  L= S=
+  while getopts ':2CDlNuvVc:f:L:S:T:' o; do
+    case $o in L) L=$OPTARG ;; S) S=$OPTARG ;; esac
+  done
+  if [ -n "$S" ]; then "$real" -S "$S" display-message -p '#{socket_path}'
+  elif [ -n "$L" ]; then "$real" -L "$L" display-message -p '#{socket_path}'
+  else "$real" display-message -p '#{socket_path}'; fi 2>/dev/null
+)
+live=/tmp/tmux-$(id -u)/default
+if [ -n "$sock" ] && [ "$(readlink -f "$sock")" = "$(readlink -f "$live")" ]; then
+  echo "tmux guard: refused kill-server on the live server ($live); it would end every agent session." >&2
+  echo "For your own server use: env -u TMUX tmux -S <own socket> kill-server" >&2
+  exit 1
+fi
+exec "$real" "$@"

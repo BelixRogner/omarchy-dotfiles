@@ -1,0 +1,25 @@
+#!/bin/bash
+# Toggle true (whole-monitor) fullscreen for the focused window, setting the
+# internal AND client fullscreen state explicitly. Needed because browser
+# windows carry sync_fullscreen = false (see ~/.config/hypr/hyprland.lua): the
+# plain `fullscreen` dispatcher would then only change Hyprland's side and the
+# browser would keep its tab bar visible while filling the monitor.
+#
+# Side effect: every fullscreen_state dispatch that changes the state also pins
+# the window's sync_fullscreen to (internal == client) at set-prop priority,
+# overriding the window rules for good. Left alone, one SUPER+F would make
+# YouTube's own fullscreen cover the whole monitor from then on instead of
+# staying in its tile. So after leaving fullscreen, drop that pin and let the
+# rules in hyprland.lua decide again.
+set -euo pipefail
+
+win=$(hyprctl activewindow -j)
+addr=$(jq -r '.address' <<<"$win")
+internal=$(jq -r '.fullscreen // 0' <<<"$win")
+
+if [[ $internal != "0" ]]; then
+  hyprctl dispatch "hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = \"address:$addr\" })" >/dev/null
+  hyprctl dispatch "hl.dsp.window.set_prop({ prop = \"sync_fullscreen\", value = \"unset\", window = \"address:$addr\" })" >/dev/null
+else
+  hyprctl dispatch "hl.dsp.window.fullscreen_state({ internal = 2, client = 2, window = \"address:$addr\" })" >/dev/null
+fi

@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+# Hide the Omarchy top bar while a video (or anything) is client-fullscreen inside its tile.
+# Browser windows carry sync_fullscreen = false (see ~/.config/hypr/hyprland.lua), so a fullscreen
+# video stays in its tile with the bar above it. Hiding the bar drops its exclusive zone and the
+# tile grows to the screen edge.
+#
+# Hide condition: some mapped, non-hidden window on its monitor's active workspace has
+# fullscreenClient != 0 and fullscreen == 0, and its top edge borders the bar strip:
+#   at.y - monitor.y <= reserved.top + gaps_out.top + border_size + 2
+# (true internal fullscreen already covers the bar, so those windows are ignored).
+#
+# Event-driven via socket2 (debounced) plus a 1 s poll (Hyprland emits no event for client-only
+# fullscreen changes, so the poll is what detects a video entering/leaving fullscreen). Only shows the bar again if it
+# hid it itself; a manual hide/show by the user is left alone until the condition clears.
+# All queries go straight to Hyprland's request socket (.socket.sock); no hyprctl processes are spawned.
+#
+# Top-edge peek: while the daemon has the bar hidden, resting the pointer against the top edge of a
+# monitor (cursor y - monitor.y <= 0 for 2 consecutive 50 ms polls) shows the bar. It stays shown while
+# the pointer is within the bar strip (y - monitor.y < bar height + 6, bar height = reserved top last seen
+# with the bar visible, default 26); after 600 ms continuously outside it, the bar is hidden again if the
+# fullscreen condition still holds (otherwise it just stays shown and the daemon lets go). Hiding the bar
+# manually during a peek counts as a user override. The cursor is polled at 20 Hz only while the daemon
+# has the bar hidden or is peeking; with the bar visible normally there is no pointer polling at all.
+# Started from ~/.config/hypr/autostart.lua.
+#
+# Usage: hypr-bar-autohide            (run the daemon)
+#        hypr-bar-autohide --check    (print one evaluation and exit; changes nothing)
+import fcntl, json, os, select, signal, socket, subprocess, sys, time
+
+DEBOUNCE = 0.15
+POLL = 1.0  # no socket2 event fires for client-only fullscreen changes, so the poll does the detecting
+PTR_POLL = 0.05      # cursor poll interval while hidden/peeking
+PEEK_DWELL = 2       # consecutive polls at the top edge before the bar is revealed (~100 ms)
+PEEK_LEAVE = 0.6     # seconds outside the bar strip before the bar is hidden again
+PEEK_MARGIN = 6      # px below the bar that still count as "on the bar"
+DEFAULT_BAR_H = 26
+FLAG = os.path.expanduser("~/.local/state/omarchy/toggles/bar-off")  # present = bar hidden
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+
+
+def log(msg):
+    print(f"hypr-bar-autohide: {msg}", file=sys.stderr, flush=True)
+
+
+def hypr_dir():
+    """Current instance dir; fall back to the newest one if Hyprland restarted under us."""
+    base = os.path.join(RUNTIME, "hypr")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(os.path.join(base, sig, ".socket2.sock")):
+        return sig
+    try:
+        dirs = sorted((d for d in os.listdir(base) if os.path.exists(os.path.join(base, d, ".socket2.sock"))),
+                      key=lambda d: os.path.getmtime(os.path.join(base, d)), reverse=True)
+    except OSError:
+        return None
+    if dirs:
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = dirs[0]  # so requests go to the same instance
+        return dirs[0]
+    return None
+
+
+def hypr_request(cmd):
+    """One request on Hyprland's socket1 (one request per connection); returns the raw reply."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or hypr_dir()
+    if not sig:
+        raise OSError("no Hyprland instance")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(3)
+        s.connect(os.path.join(RUNTIME, "hypr", sig, ".socket.sock"))
+        s.sendall(cmd.encode())
+        chunks = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    return b"".join(chunks).decode()
+
+
+def hyprctl(*args):
+    """JSON query, equivalent to `hyprctl <args> -j`."""
+    return json.loads(hypr_request("j/" + " ".join(args)))
+
+
+_opts = (0.0, 0, 0)  # (fetched_at, gaps_top, border); refreshed every 30 s to keep the poll cheap
+
+
+def layout_options():
+    global _opts
+    if time.monotonic() - _opts[0] > 30:
+        gaps_top = int(str(hyprctl("getoption", "general:gaps_out").get("css", "0")).split()[0])
+        border = int(hyprctl("getoption", "general:border_size").get("int", 0))
+        _opts = (time.monotonic(), gaps_top, border)
+    return _opts[1], _opts[2]
+
+
+def evaluate():
+    """Return (need_hide, reason, monitors)."""
+    mons = hyprctl("monitors")
+    monitors = {m["id"]: m for m in mons}
+    clients = hyprctl("clients")
+    gaps_top, border = layout_options()
+    for c in clients:
+        m = monitors.get(c.get("monitor"))
+        if (not m or not c.get("mapped") or c.get("hidden") or c.get("fullscreen", 0) != 0
+                or c.get("fullscreenClient", 0) == 0
+                or c.get("workspace", {}).get("id") != m["activeWorkspace"]["id"]):
+            continue
+        limit = m["reserved"][1] + gaps_top + border + 2
+        dy = c["at"][1] - m["y"]
+        if dy <= limit:
+            return True, f"{c.get('class')} on {m['name']} ws {m['activeWorkspace']['id']} (y={dy} <= {limit})", mons
+    return False, "no client-fullscreen tile at the top of a visible workspace", mons
+
+
+def bar_hidden():
+    return os.path.exists(FLAG)
+
+
+def set_bar(hide):
+    # omarchy-toggle-bar on = create bar-off flag = HIDE; off = remove flag = SHOW.
+    subprocess.run(["omarchy-toggle-bar", "on" if hide else "off"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+
+ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
+
+
+class State:
+    we_hid = False      # we created the flag and owe a restore (stays True during a peek)
+    suppressed = False  # user overrode us; do nothing until the condition clears
+    peeking = False     # bar temporarily shown because the pointer hit the top edge
+
+    def __init__(self):
+        self.monitors = []      # last monitors reply (geometry for the cursor poll)
+        self.bar_h = {}         # monitor name -> reserved top seen while the bar was visible
+        self.edge_hits = 0
+        self.outside_since = None
+        self.last_ptr_err = 0.0
+
+    @property
+    def polling(self):
+        return self.we_hid or self.peeking
+
+    def _stop_peek(self):
+        self.peeking = False
+        self.edge_hits = 0
+        self.outside_since = None
+
+    def step(self):
+        try:
+            need, why, self.monitors = evaluate()
+        except ERRORS as e:
+            log(f"evaluate failed: {e}")
+            return
+        hidden = bar_hidden()
+        if not hidden:
+            for m in self.monitors:
+                if m["reserved"][1] > 0:
+                    self.bar_h[m["name"]] = m["reserved"][1]
+        if need:
+            if self.suppressed:
+                return
+            if self.we_hid:
+                if self.peeking:
+                    if hidden:  # user hid the bar by hand during a peek
+                        self._stop_peek()
+                        self.we_hid, self.suppressed = False, True
+                        log("bar hidden manually during peek; leaving it alone until fullscreen ends")
+                    return
+                if not hidden:  # user showed the bar again while we had it hidden
+                    self.we_hid, self.suppressed = False, True
+                    log("bar shown manually; leaving it alone until fullscreen ends")
+                return
+            if hidden:  # user already hid it
+                self.suppressed = True
+                log("bar already hidden by user; not managing it")
+                return
+            set_bar(True)
+            self.we_hid = True
+            self.edge_hits = 0
+            log(f"hide: {why}")
+        else:
+            self.suppressed = False
+            if self.we_hid:
+                self.we_hid = False
+                was_peeking = self.peeking
+                self._stop_peek()
+                if hidden:
+                    set_bar(False)
+                    log("show: fullscreen tile gone")
+                elif was_peeking:
+                    log("show: fullscreen tile gone during peek; bar stays shown")
+
+    def poll_pointer(self):
+        try:
+            pos = hyprctl("cursorpos")
+            x, y = pos["x"], pos["y"]
+        except ERRORS as e:
+            now = time.monotonic()
+            if now - self.last_ptr_err > 10:
+                self.last_ptr_err = now
+                log(f"cursorpos failed: {e}")
+            return
+        mon = None
+        for m in self.monitors:
+            s = m.get("scale") or 1
+            if m["x"] <= x < m["x"] + m["width"] / s and m["y"] <= y < m["y"] + m["height"] / s:
+                mon = m
+                break
+        if mon is None:
+            self.edge_hits = 0
+            return
+        dy = y - mon["y"]
+        if not self.peeking:
+            if dy <= 0:
+                self.edge_hits += 1
+                if self.edge_hits >= PEEK_DWELL:
+                    set_bar(False)
+                    self.peeking = True
+                    self.edge_hits = 0
+                    self.outside_since = None
+                    log("peek: show")
+            else:
+                self.edge_hits = 0
+            return
+        if dy < self.bar_h.get(mon["name"], DEFAULT_BAR_H) + PEEK_MARGIN:
+            self.outside_since = None
+            return
+        now = time.monotonic()
+        if self.outside_since is None:
+            self.outside_since = now
+            return
+        if now - self.outside_since < PEEK_LEAVE:
+            return
+        self.end_peek()
+
+    def end_peek(self):
+        try:
+            need, why, self.monitors = evaluate()
+        except ERRORS as e:
+            log(f"evaluate failed: {e}")
+            return  # stay peeking; retried on the next cursor poll
+        hidden = bar_hidden()
+        self._stop_peek()
+        if hidden:  # user hid it by hand meanwhile
+            self.we_hid = False
+            self.suppressed = need
+            log("bar hidden manually during peek; not managing it")
+        elif need:
+            set_bar(True)
+            log("peek: hide")
+        else:
+            self.we_hid = False
+            log("show: fullscreen tile gone during peek; bar stays shown")
+
+    def restore(self):
+        if self.we_hid and bar_hidden():
+            set_bar(False)
+            log("show: exiting")
+        self.we_hid = False
+        self._stop_peek()
+
+
+def connect():
+    """Block until socket2 exists and accepts a connection (exponential backoff)."""
+    delay = 0.5
+    while True:
+        sig = hypr_dir()
+        if sig:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(os.path.join(RUNTIME, "hypr", sig, ".socket2.sock"))
+                return s
+            except OSError:
+                s.close()
+        time.sleep(delay)
+        delay = min(delay * 2, 10)
+
+
+def main():
+    if "--check" in sys.argv[1:] or "--dry-run" in sys.argv[1:]:
+        hypr_dir()
+        need, why, _ = evaluate()
+        print(f"need_hide={need} bar_hidden={bar_hidden()} reason: {why}")
+        return
+
+    lock = open(os.path.join(RUNTIME, "hypr-bar-autohide.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("already running")
+        sys.exit(0)
+
+    state = State()
+
+    def on_signal(signum, _frame):
+        state.restore()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    while True:
+        sock = connect()
+        log("connected")
+        state.step()
+        last_eval, pending, buf = time.monotonic(), None, b""
+        next_ptr = 0.0
+        while True:
+            now = time.monotonic()
+            eval_at = pending if pending is not None else last_eval + POLL
+            deadline = min(eval_at, next_ptr) if state.polling else eval_at
+            r, _, _ = select.select([sock], [], [], max(0.0, deadline - now))
+            if r:
+                data = sock.recv(65536)
+                if not data:
+                    break  # Hyprland closed the socket (restart/exit)
+                buf += data
+                if b"\n" in buf:
+                    buf = buf.rsplit(b"\n", 1)[1]
+                    if pending is None:
+                        pending = time.monotonic() + DEBOUNCE
+                continue
+            now = time.monotonic()
+            if state.polling and now >= next_ptr:
+                state.poll_pointer()
+                next_ptr = now + PTR_POLL
+            if now >= eval_at:
+                pending = None
+                state.step()
+                last_eval = time.monotonic()
+        sock.close()
+        log("socket closed; reconnecting")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stopgap (2026-11-22): no process may open a Google sign-in page in a browser on its own.
+# Remove this file to restore normal behaviour.
+case "$*" in
+  *accounts.google.com*) echo "xdg-open: blocked automatic Google sign-in page" >&2; exit 0 ;;
+esac
+exec /usr/bin/xdg-open "$@"

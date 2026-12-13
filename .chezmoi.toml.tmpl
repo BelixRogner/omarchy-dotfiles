@@ -1,0 +1,5 @@
+{{- $name := promptStringOnce . "name" "Your name (for git and the compose keys)" -}}
+{{- $email := promptStringOnce . "email" "Your email (for git and the compose keys)" -}}
+[data]
+  name = {{ $name | quote }}
+  email = {{ $email | quote }}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Move windows opened by agents and tests to workspace 9, off the owner's screen
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/agent-window-mover
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
