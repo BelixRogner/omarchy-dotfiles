@@ -96,7 +96,7 @@
     "transparent": false
   },
   "dock": {
-    "visibility": "hidden"
+    "visibility": "off"
   },
   "idle": {
     "lock": 900,
